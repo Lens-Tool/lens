@@ -1,4 +1,5 @@
 import { fileURLToPath } from 'node:url';
+import { readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { mkdtemp, writeFile, rm, symlink } from 'node:fs/promises';
@@ -167,9 +168,21 @@ describe('expand_symbol tool (MCP protocol)', () => {
     });
     expect(result.isError).toBe(true);
     const output = text(result);
-    // TODO(NOT_FOUND): expect 'NOT_FOUND' here once the code exists in shared (PR #27).
-    expect(output).toMatch(/^INVALID_INPUT: /);
+    expect(output).toMatch(/^NOT_FOUND: /);
     expect(output).toContain('Symbol not found: NonExistent');
+    expect(events).toHaveLength(0);
+  });
+
+  it('refuses to locate symbols in a file with syntax errors', async () => {
+    const result = await client.callTool({
+      name: 'expand_symbol',
+      arguments: { path: fixture('python-edge/syntax_error.py'), symbol: 'SampleService' },
+    });
+    expect(result.isError).toBe(true);
+    const output = text(result);
+    expect(output).toMatch(/^INVALID_INPUT: /);
+    expect(output).toContain('syntax errors');
+    expect(output).toContain('level "raw"');
     expect(events).toHaveLength(0);
   });
 
@@ -459,5 +472,138 @@ describe('expand_symbol tool (temporary project folders)', () => {
       expect(text(result)).not.toContain(root);
       expect(text(result)).not.toContain('a.py');
     }
+  });
+});
+
+describe('read_file_compressed tells the agent when it returns a file unchanged (S2-19)', () => {
+  let client: Client;
+
+  beforeEach(async () => {
+    const server = createServer({
+      projectId: 'proj_test0004',
+      sessionId: 'sess_test0004',
+      repoRoot: fixtureDir,
+    });
+    const [clientSide, serverSide] = InMemoryTransport.createLinkedPair();
+    client = new Client({ name: 'test', version: '0.0.0' });
+    await Promise.all([server.connect(serverSide), client.connect(clientSide)]);
+  });
+
+  afterEach(async () => {
+    await client.close();
+  });
+
+  const blocks = (result: Awaited<ReturnType<Client['callTool']>>) =>
+    result.content as { type: string; text: string }[];
+
+  it('puts a warning block before the unchanged file for a syntax error', async () => {
+    const path = fixture('python-edge/syntax_error.py');
+    const result = await client.callTool({
+      name: 'read_file_compressed',
+      arguments: { path, level: 'signatures' },
+    });
+    expect(result.isError).toBeFalsy();
+    const [warning, file] = blocks(result);
+    expect(warning?.text).toMatch(/^\[lens warning\] Syntax error detected/);
+    expect(file?.text).toBe(readFileSync(path, 'utf8'));
+  });
+
+  it('sends only the file when there is nothing to warn about', async () => {
+    const result = await client.callTool({
+      name: 'read_file_compressed',
+      arguments: { path: fixture('python-repo/services.py'), level: 'signatures' },
+    });
+    expect(blocks(result)).toHaveLength(1);
+    expect(blocks(result)[0]?.text).not.toContain('[lens warning]');
+  });
+});
+
+describe('read_file_compressed stays inside the project root (S2-19)', () => {
+  let root: string;
+  let outside: string;
+  let client: Client;
+  let events: UsageEvent[];
+
+  beforeEach(async () => {
+    root = await mkdtemp(join(tmpdir(), 'lens-read-root-'));
+    outside = await mkdtemp(join(tmpdir(), 'lens-read-outside-'));
+    events = [];
+    const server = createServer({
+      projectId: 'proj_test0003',
+      sessionId: 'sess_test0003',
+      repoRoot: root,
+      onEvent: (event) => events.push(event),
+    });
+    const [clientSide, serverSide] = InMemoryTransport.createLinkedPair();
+    client = new Client({ name: 'test', version: '0.0.0' });
+    await Promise.all([server.connect(serverSide), client.connect(clientSide)]);
+  });
+
+  afterEach(async () => {
+    await client.close();
+    await rm(root, { recursive: true, force: true });
+    await rm(outside, { recursive: true, force: true });
+  });
+
+  const text = (result: Awaited<ReturnType<Client['callTool']>>): string =>
+    (result.content as { type: string; text: string }[]).map((c) => c.text).join('\n');
+
+  it('reads a file inside the root', async () => {
+    await writeFile(join(root, 'a.py'), 'def f():\n    return 1\n', 'utf8');
+    const result = await client.callTool({
+      name: 'read_file_compressed',
+      arguments: { path: join(root, 'a.py'), level: 'raw' },
+    });
+    expect(result.isError).toBeFalsy();
+    expect(text(result)).toContain('def f()');
+    expect(events).toHaveLength(1);
+  });
+
+  it('rejects an absolute path outside the root without echoing the path or content', async () => {
+    const file = join(outside, 'invented_outside.py');
+    await writeFile(file, 'TOKEN = "invented-value"\n', 'utf8');
+    const result = await client.callTool({
+      name: 'read_file_compressed',
+      arguments: { path: file, level: 'raw' },
+    });
+    expect(result.isError).toBe(true);
+    expect(text(result)).toMatch(/^INVALID_INPUT: Path must be inside the repository root/);
+    expect(text(result)).not.toContain('invented');
+    expect(events).toHaveLength(0);
+  });
+
+  it('rejects a relative path that climbs out of the root', async () => {
+    const result = await client.callTool({
+      name: 'read_file_compressed',
+      arguments: { path: '../outside.py' },
+    });
+    expect(result.isError).toBe(true);
+    expect(text(result)).toMatch(/^INVALID_INPUT: /);
+    expect(events).toHaveLength(0);
+  });
+
+  it('rejects a symlink inside the root that points outside it', async (ctx) => {
+    const target = join(outside, 'secret.py');
+    await writeFile(target, 'SECRET = "invented-value"\n', 'utf8');
+    try {
+      await symlink(target, join(root, 'link.py'));
+    } catch {
+      ctx.skip(); // for example Windows without the right to create symlinks
+    }
+    const result = await client.callTool({
+      name: 'read_file_compressed',
+      arguments: { path: join(root, 'link.py'), level: 'raw' },
+    });
+    expect(result.isError).toBe(true);
+    expect(text(result)).not.toContain('invented-value');
+  });
+
+  it('still returns FILE_NOT_FOUND for a missing file inside the root', async () => {
+    const result = await client.callTool({
+      name: 'read_file_compressed',
+      arguments: { path: join(root, 'missing.py') },
+    });
+    expect(result.isError).toBe(true);
+    expect(text(result)).toMatch(/^FILE_NOT_FOUND: /);
   });
 });

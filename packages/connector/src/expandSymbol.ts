@@ -1,5 +1,4 @@
-import { readFile, realpath } from 'node:fs/promises';
-import * as path from 'node:path';
+import { readFile } from 'node:fs/promises';
 import { performance } from 'node:perf_hooks';
 import {
   detectLanguage,
@@ -18,6 +17,7 @@ import {
   type TokenCounter,
   type UsageEvent,
 } from '@lens/shared';
+import { resolveInsideRoot } from './pathGuard.js';
 
 export interface ExpandSymbolDeps {
   projectId: string;
@@ -41,9 +41,8 @@ export interface ExpandSymbolResultWithQualifiedName extends ExpandSymbolResult 
   qualifiedName: string;
 }
 
-// Internal constant for "symbol not found" - maps to INVALID_INPUT for now
-// TODO(NOT_FOUND): Switch to 'NOT_FOUND' once added to shared LensErrorCode
-export const SYMBOL_NOT_FOUND_CODE = 'INVALID_INPUT' as const;
+// Error code for "symbol not found" (NOT_FOUND exists in @lens/shared since S2-09).
+export const SYMBOL_NOT_FOUND_CODE = 'NOT_FOUND' as const;
 export const SYMBOL_NOT_FOUND_MSG = (symbol: string) => `Symbol not found: ${symbol}`;
 
 let sharedParser: Promise<WasmParser> | undefined;
@@ -84,12 +83,6 @@ function buildSymbolRef(sym: SymbolNode): SymbolRef {
   };
 }
 
-/** True when `target` is `root` or lies below it (both already absolute). */
-function isInside(root: string, target: string): boolean {
-  const relative = path.relative(root, target);
-  return relative !== '..' && !relative.startsWith('..' + path.sep) && !path.isAbsolute(relative);
-}
-
 export async function expandSymbol(
   inputPath: string,
   deps: ExpandSymbolDeps,
@@ -99,36 +92,8 @@ export async function expandSymbol(
   const now = deps.now ?? (() => new Date());
   const started = performance.now();
 
-  // 1. Validate path is inside repo root (with symlink resolution)
-  // The root may be written in a form that realpath() changes: a symlink or junction, a Windows 8.3
-  // short name (RUNNER~1) or macOS /var -> /private/var. A path under the root as the caller wrote it
-  // must still be accepted, so the cheap lexical check accepts either form of the root. The real
-  // security check is the second one, after realpath, where both sides are fully resolved.
-  const rawRoot = path.resolve(deps.repoRoot);
-  const realRoot = await realpath(deps.repoRoot);
-  const resolvedInputPath = path.isAbsolute(inputPath)
-    ? path.resolve(inputPath)
-    : path.resolve(rawRoot, inputPath);
-
-  // Check path traversal before realpath (which fails on non-existent paths)
-  if (!isInside(rawRoot, resolvedInputPath) && !isInside(realRoot, resolvedInputPath)) {
-    throw new LensError('INVALID_INPUT', 'Path must be inside the repository root.');
-  }
-
-  // Now resolve symlinks and check again
-  let realPath: string;
-  try {
-    realPath = await realpath(resolvedInputPath);
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
-      throw new LensError('FILE_NOT_FOUND', 'The requested file does not exist.');
-    }
-    throw new LensError('INTERNAL', 'The file could not be read.');
-  }
-
-  if (!isInside(realRoot, realPath)) {
-    throw new LensError('INVALID_INPUT', 'Path must be inside the repository root.');
-  }
+  // 1. Validate path is inside repo root (with symlink resolution), see pathGuard.ts
+  const realPath = await resolveInsideRoot(deps.repoRoot, inputPath);
 
   // 2. Detect language first (cheap, no file read)
   const language = detectLanguage(realPath);
@@ -152,9 +117,21 @@ export async function expandSymbol(
 
   // 4. Extract symbols
   const parser = deps.parser ?? (await getParser());
-  const symbols: SymbolNode[] = await withParsedFile(parser, source, 'python', (file) =>
-    extractPythonSymbols(file.root, source),
+  // A broken tree gives unreliable symbols (some are missing, line ranges can be wrong), so do not
+  // extract from it (docs/architecture.md, S2-07). Tell the agent how to get the code instead.
+  const extracted: SymbolNode[] | undefined = await withParsedFile(
+    parser,
+    source,
+    'python',
+    (file) => (file.hasSyntaxError ? undefined : extractPythonSymbols(file.root, source)),
   );
+  if (extracted === undefined) {
+    throw new LensError(
+      'INVALID_INPUT',
+      'The file has syntax errors, so symbols cannot be located reliably. Use read_file_compressed with level "raw" to read it.',
+    );
+  }
+  const symbols = extracted;
 
   // 5. Find matches (exact match on name or qualifiedName)
   const matches = findMatchingSymbols(symbols, symbol);
